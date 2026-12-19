@@ -521,13 +521,13 @@ def save_voice_id(**values) -> None:
 #        the assistant's own voice out; "on"; "off"
 # record "on" and the last seconds of microphone and playback are saved to
 #        logs/aec/ after each answer, for tuning to a room (local only)
-_BARGE_IN_DEFAULTS = {"mode": "auto", "record": False}
+_BARGE_IN_DEFAULTS = {"mode": "off", "record": False}
 
 
 def get_barge_in() -> dict:
     out = _section("barge_in", _BARGE_IN_DEFAULTS)
     if out["mode"] not in ("auto", "on", "off"):
-        out["mode"] = "auto"
+        out["mode"] = "off"
     return out
 
 

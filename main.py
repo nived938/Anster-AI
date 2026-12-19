@@ -1701,9 +1701,16 @@ class JarvisLive:
             self._barge_mode, self._barge_mode_at = mode, time.monotonic()
         if mode == "off":
             return False
-        # "auto": not before the canceller has heard a few sentences of this
-        # room; "on": from the first sentence.
-        return mode == "on" or self._barge_spoken_s >= 3.0
+        # "on": allow from the first sentence (for headphones).
+        if mode == "on":
+            return True
+        # "auto": only once the room is actually well cancelled (>=12 dB) or
+        # speaker-to-mic coupling is low (headphones <= 0.15). Open speakers at
+        # 8-10 dB / coupling 0.4 stay suppressed so JARVIS never cuts itself off.
+        if self._barge_spoken_s < 3.0:
+            return False
+        c = self._aec.coupling
+        return (self._aec.erle_db >= 12.0) or (c is not None and c <= 0.15)
 
     def _barge_summary(self) -> None:
         """A stretch of speech ended: one line on what the canceller and the

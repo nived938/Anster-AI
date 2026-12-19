@@ -2126,6 +2126,10 @@ class MainWindow(QMainWindow):
         self._ptt_btn.clicked.connect(self._toggle_ptt)
         self._refresh_talk_btns()
 
+        self._barge_btn = _row(QPushButton())
+        self._barge_btn.clicked.connect(self._cycle_barge_in)
+        self._refresh_barge_btn()
+
         self._hud_btn = _row(QPushButton())
         self._hud_btn.clicked.connect(self._toggle_hud_style)
         self._refresh_hud_btn()
@@ -3283,6 +3287,25 @@ class MainWindow(QMainWindow):
         from memory.config_manager import get_opening_animation, save_opening_animation
         save_opening_animation(not get_opening_animation())
         self._refresh_startup_btns()
+
+    def _refresh_barge_btn(self):
+        from memory.config_manager import get_barge_in
+        mode = get_barge_in().get("mode", "off")
+        if hasattr(self, "_barge_btn"):
+            self._barge_btn.setText(f"🗣  BARGE-IN: {mode.upper()}")
+            self._barge_btn.setStyleSheet(btn_css("dim" if mode == "off" else "on"))
+            self._barge_btn.setToolTip(
+                "Stop JARVIS by speaking over it. OFF stops speaker self-interruptions "
+                "(Esc / Interrupt still works immediately). AUTO / ON is best with headphones."
+            )
+
+    def _cycle_barge_in(self):
+        from memory.config_manager import get_barge_in, save_barge_in
+        order = ("off", "auto", "on")
+        cur = get_barge_in().get("mode", "off")
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "off"
+        save_barge_in(mode=nxt)
+        self._refresh_barge_btn()
 
     def _toggle_ptt(self):
         from memory.config_manager import (get_push_to_talk_enabled,

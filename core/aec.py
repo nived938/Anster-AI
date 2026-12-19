@@ -533,7 +533,7 @@ class BargeIn:
     def _limits(self) -> tuple[float, float]:
         ratio = float(np.percentile(self._ratio_hist, 95)) if self._ratio_hist else 1.0
         noise = float(np.percentile(self._noise_hist, 50)) if self._noise_hist else 0.002
-        return max(ratio * 2.0, 0.05), max(noise * 4.0, 0.006)
+        return max(ratio * 2.5, 0.08), max(noise * 4.5, 0.008)
 
     def feed(self, cleaned: np.ndarray, echo_rms: float, raw_rms: float = 0.0,
              ref_rms: float = 0.0, coupling: Optional[float] = None,
@@ -554,13 +554,16 @@ class BargeIn:
         left = float(np.sqrt(np.mean(cleaned * cleaned)))
         self._pre.append(cleaned)
         r_lim, a_lim = self._limits()
-        # What is left, per unit of sound being played: steady for echo (it
-        # moves with the playback), and far higher for a person, whose voice
-        # has nothing to do with what is playing. Measured against the
-        # playback rather than the filter's own prediction, which swings
-        # wildly in the gaps between syllables.
-        ratio = left / max(ref_rms, 1e-4) if ref_rms > 0 else left / max(echo_rms, 1e-6)
-        by_cancel = reliable and self.learned and left > a_lim and ratio > r_lim
+        # What is left, per unit of sound being played: only meaningful while
+        # something audible is playing (ref_rms >= 0.01). Dividing a decaying
+        # room-reverb tail by a near-zero syllable pause spiked ratio to >18000x
+        # and caused false self-interruptions.
+        if ref_rms >= 0.01:
+            ratio = left / ref_rms
+            by_cancel = reliable and self.learned and left > a_lim and ratio > r_lim
+        else:
+            ratio = 0.0
+            by_cancel = False
         noise = self._noise()
         bound = echo_max if echo_max is not None else (
             None if coupling is None else coupling * ref_rms)
@@ -569,6 +572,13 @@ class BargeIn:
             excess = raw_rms * raw_rms - noise * noise
             by_coupling = (excess > 4.0 * bound * bound + 4.0 * noise * noise
                            and raw_rms > 0.004)
+        # When the canceller only achieves moderate ERLE (e.g. 8-10 dB on open
+        # speakers) and the bulk delay shifts slightly, a loud syllable of our
+        # own echo can spike left/ref_rms temporarily. Requiring the raw mic to
+        # rise modestly above the room's own echo bound (1.4x) blocks self-cuts
+        # while still letting any normal voice interrupt instantly.
+        if by_cancel and bound is not None and raw_rms < 1.4 * bound:
+            by_cancel = False
         # A clipping microphone (the speakers turned up, the microphone gain
         # high) cannot be judged: clipped audio is not the playback any more,
         # no canceller removes it, and the assistant's own voice then looks
@@ -623,10 +633,12 @@ class BargeIn:
                     and ratio < (r_lim * 0.7 if self.learned else 1.0)):
                 self._ratio_hist.append(ratio)
             self._run = 0
-        # Two thirds of the last ~0.4 s, ending on speech (syllables have gaps).
+        # Require 2/3 of the ~0.4 s window AND voiced pitch for BOTH detectors
+        # so unvoiced reverb tails, clicks, or brief filter misalignment bursts
+        # never interrupt JARVIS mid-sentence.
         need = max(3, int(np.ceil(self._window * 0.66)))
         if (speech and len(self._votes) == self._window and sum(self._votes) >= need
-                and (by_cancel or sum(self._voiced_votes) >= 3)):
+                and sum(self._voiced_votes) >= 3):
             pre = list(self._pre)[-(self._window + 3):]
             self._votes.clear()
             self._run = 0
