@@ -335,6 +335,8 @@ class PilotConfig:
     enable_web_search: bool = True
     show_hud_panel: bool = True
     confirm_risky: bool = True
+    show_pilot_cursor: bool = True
+    detect_user_takeover: bool = True
 
 
 @dataclass
@@ -375,6 +377,30 @@ class PilotController:
         self._player = None
         self._cfg = PilotConfig()
         self._force_frame = threading.Event()
+        self._guard = None
+
+    def _cursor(self, action: str, x: int = 0, y: int = 0, text: str = "") -> None:
+        if not self._cfg.show_pilot_cursor and action != "hide":
+            return
+        if self._player is not None and hasattr(self._player, "pilot_cursor"):
+            try:
+                self._player.pilot_cursor(action, int(x), int(y), str(text or ""))
+            except Exception:
+                pass
+
+    def _on_user_takeover(self, source: str) -> None:
+        with self._lock:
+            if not self._running or self._stop_ev.is_set() or self._paused:
+                return
+            what = "moved your mouse" if source == "mouse" else "pressed a key on your keyboard"
+            q = f"You {what}. Do you want to continue Pilot Mode?"
+            self._paused = True
+            self._waiting_q = q
+        self._cursor("pause", text="PAUSED · USER")
+        self._log(q)
+        self._say(
+            f"Tell the user immediately in one short sentence in their own language: {q}"
+        )
 
     def status(self) -> PilotStatus:
         with self._lock:
@@ -453,6 +479,7 @@ class PilotController:
             target=self._run_thread, name="jarvis-pilot-mode", daemon=True
         )
         self._thread.start()
+        self._cursor("show", 960, 540, "PILOT")
         return True, (
             f"Pilot Mode starting"
             + (f" for: {self._goal}" if self._goal else " (watching all screens, awaiting instructions)")
@@ -461,9 +488,16 @@ class PilotController:
     def stop(self) -> tuple[bool, str]:
         with self._lock:
             if not self._running:
+                self._cursor("hide")
                 return False, "Pilot Mode is not running."
             self._stop_ev.set()
             self._paused = False
+        if self._guard is not None:
+            try:
+                self._guard.stop()
+            except Exception:
+                pass
+        self._cursor("hide")
         self._log("Stopping Pilot Mode…")
         return True, "Pilot Mode stopping."
 
@@ -472,6 +506,12 @@ class PilotController:
             if not self._running:
                 return False, "Pilot Mode is not running."
             self._paused = True
+        if self._guard is not None:
+            try:
+                self._guard.disarm()
+            except Exception:
+                pass
+        self._cursor("pause", text="PAUSED")
         self._log("Paused.")
         return True, "Pilot Mode paused."
 
@@ -481,6 +521,12 @@ class PilotController:
                 return False, "Pilot Mode is not running."
             self._paused = False
             self._waiting_q = ""
+        if self._guard is not None:
+            try:
+                self._guard.rebaseline()
+            except Exception:
+                pass
+        self._cursor("show", text="PILOT")
         self._force_frame.set()
         self._log("Resumed.")
         return True, "Pilot Mode resumed."
@@ -611,15 +657,22 @@ class PilotController:
 
         def _verified_act(label: str, do_fn, *, check_self: tuple[int, int] | None = None) -> dict[str, Any]:
             if check_self is not None:
-                # Never blindly click JARVIS's own window
                 try:
                     wt, wp = screen_verify.foreground_info()
                     if screen_verify.is_self_window(wp, wt):
-                        pass  # may be clicking another monitor, let pixel diff check decide
+                        pass
                 except Exception:
                     pass
+            with self._lock:
+                if self._paused or self._stop_ev.is_set():
+                    return {"ok": False, "error": "Paused because user took over mouse/keyboard."}
             before = screen_verify.snapshot(label="pilot_b", save_image=False)
-            act_res = do_fn()
+            guard = self._guard
+            if guard is not None:
+                with guard.pilot_action():
+                    act_res = do_fn()
+            else:
+                act_res = do_fn()
             if hasattr(act_res, "ok") and not act_res.ok:
                 return {"ok": False, "error": str(getattr(act_res, "error", act_res))}
             after, _ = screen_verify.wait_for_change(before, timeout_s=1.8, poll_s=0.18, save_image=False)
@@ -640,6 +693,14 @@ class PilotController:
             clicks = max(1, min(3, int(a.get("clicks") or 1)))
             lbl = str(a.get("label") or f"click({vx},{vy})")
             mon = screen_verify.monitor_for_point(vx, vy)
+            # Glide Pilot's own pointer visually to the target first, then click ripple
+            self._cursor("move", vx, vy, lbl[:24])
+            time.sleep(0.24)
+            with self._lock:
+                if self._paused or self._stop_ev.is_set():
+                    return {"ok": False, "error": "Paused because user took over mouse/keyboard."}
+            click_tag = ("DOUBLE" if clicks == 2 else btn.upper()) + (f" · {lbl[:14]}" if lbl else "")
+            self._cursor("click", vx, vy, click_tag)
             pt = screenact.Point(vx, vy, origin="vision", label=lbl)
             res = _verified_act(f"click({vx},{vy} M{mon})", lambda: screenact.click(pt, button=btn, clicks=clicks), check_self=(vx, vy))
             res["virtual_xy"] = [vx, vy]
@@ -649,6 +710,9 @@ class PilotController:
         if fn == "drag":
             x1, y1 = to_virtual_point(float(a.get("x1", 0)), float(a.get("y1", 0)), self._cfg.coord_space)
             x2, y2 = to_virtual_point(float(a.get("x2", 0)), float(a.get("y2", 0)), self._cfg.coord_space)
+            self._cursor("move", x1, y1, "DRAG START")
+            time.sleep(0.20)
+            self._cursor("move", x2, y2, "DRAG END")
             return _verified_act(
                 f"drag({x1},{y1}->{x2},{y2})",
                 lambda: screenact.drag(screenact.Point(x1, y1, origin="vision"), screenact.Point(x2, y2, origin="vision")),
@@ -660,6 +724,8 @@ class PilotController:
             target = None
             if a.get("x") is not None and a.get("y") is not None:
                 vx, vy = to_virtual_point(float(a["x"]), float(a["y"]), self._cfg.coord_space)
+                self._cursor("move", vx, vy, f"SCROLL {direction.upper()}")
+                time.sleep(0.16)
                 target = screenact.Point(vx, vy, origin="vision")
             return _verified_act(f"scroll({direction}x{amount})", lambda: screenact.scroll(direction, amount, target=target))
 
@@ -668,6 +734,7 @@ class PilotController:
             wt, wp = screen_verify.foreground_info()
             if screen_verify.is_self_window(wp, wt):
                 return {"ok": False, "error": "JARVIS's own window has focus — click or focus_app() on the target app first."}
+            self._cursor("type", text=f"⌨ {txt[:20]}")
             return _verified_act(f"type({len(txt)} chars)", lambda: screenact.type_text(txt))
 
         if fn == "press":
@@ -675,14 +742,19 @@ class PilotController:
             wt, wp = screen_verify.foreground_info()
             if screen_verify.is_self_window(wp, wt) and keys.lower() not in ("win", "alt+tab"):
                 return {"ok": False, "error": "JARVIS's own window has focus — click or focus_app() on the target app first."}
+            self._cursor("type", text=f"⏎ {keys}")
             return _verified_act(f"press({keys})", lambda: screenact.press(keys))
 
         return {"ok": False, "error": f"Unknown pilot tool: {fn}"}
 
     # ── Background thread + asyncio Live session ─────────────────────────────
     def _run_thread(self) -> None:
+        from core.pilot_input_guard import UserTakeoverGuard
         try:
             with screen_verify.acting_lock():
+                if self._cfg.detect_user_takeover:
+                    self._guard = UserTakeoverGuard(self._on_user_takeover)
+                    self._guard.start()
                 asyncio.run(self._run_async())
         except screen_verify.AgentActing as exc:
             self._log(str(exc))
@@ -691,6 +763,13 @@ class PilotController:
             self._log(f"Pilot Mode error: {exc}")
             self._say(f"Tell the user briefly in their own language that Pilot Mode stopped with an error: {exc}")
         finally:
+            if self._guard is not None:
+                try:
+                    self._guard.stop()
+                except Exception:
+                    pass
+                self._guard = None
+            self._cursor("hide")
             with self._lock:
                 self._running = False
                 self._paused = False

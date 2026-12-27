@@ -425,6 +425,10 @@ class JarvisUI:
         """Thread-safe: hide the animated AI image generation preview and restore the HUD."""
         self._win._image_loading_hide_sig.emit()
 
+    def pilot_cursor(self, action: str, x: int = 0, y: int = 0, text: str = "") -> None:
+        """Thread-safe: move/click/pause/hide JARVIS Pilot Mode's own pointer overlay."""
+        self._win._pilot_cursor_sig.emit(str(action or ""), int(x), int(y), str(text or ""))
+
     def stop_video(self) -> None:
         """Thread-safe: close the video and give the HUD back to the avatar."""
         self._win._video_close_sig.emit()

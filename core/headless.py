@@ -67,6 +67,9 @@ class HeadlessPlayer:
     def hide_image_loading(self) -> None:
         self.image_loading = None
 
+    def pilot_cursor(self, action: str, x: int = 0, y: int = 0, text: str = "") -> None:
+        self.last_pilot_cursor = (action, int(x), int(y), str(text or ""))
+
     def show_visual(self, card: dict) -> None:
         self.visuals.append(dict(card or {}))
 

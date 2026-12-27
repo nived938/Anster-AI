@@ -75,6 +75,18 @@ PLUGIN_SETTINGS = {
             "type": "toggle",
             "default": True,
         },
+        {
+            "key": "show_pilot_cursor",
+            "label": "Show Pilot Mode's own glowing mouse pointer overlay",
+            "type": "toggle",
+            "default": True,
+        },
+        {
+            "key": "detect_user_takeover",
+            "label": "Pause & ask to continue if you move mouse or press a key",
+            "type": "toggle",
+            "default": True,
+        },
     ],
 }
 
@@ -110,6 +122,8 @@ def _load_cfg() -> PilotConfig:
         enable_web_search=bool(_setting("enable_web_search", True)),
         show_hud_panel=bool(_setting("show_hud_panel", True)),
         confirm_risky=bool(_setting("confirm_risky", True)),
+        show_pilot_cursor=bool(_setting("show_pilot_cursor", True)),
+        detect_user_takeover=bool(_setting("detect_user_takeover", True)),
     )
 
 
@@ -179,7 +193,9 @@ PLUGIN = {
         "out verified step-by-step actions (click, type, press, scroll, drag, open_app, "
         "focus_app, open_url). "
         "Actions: 'start' (optional 'goal' — omit to enter live watching mode), "
-        "'instruct' (send a new goal/answer mid-flight), 'pause', 'resume', 'status', 'stop'."
+        "'instruct' (send a new goal/answer mid-flight), 'pause', 'resume' (when the user "
+        "answers yes/continue after moving their mouse or keyboard), 'status', 'stop' "
+        "(when the user says no/stop)."
     ),
     "parameters": {
         "type": "OBJECT",

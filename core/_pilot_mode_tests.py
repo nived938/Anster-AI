@@ -93,10 +93,86 @@ class PilotModeTests(unittest.TestCase):
         from plugins import pilot_mode as pm
         self.assertEqual(pm.PLUGIN["name"], "pilot_mode")
         self.assertEqual(pm.PLUGIN_SETTINGS["namespace"], "pilot_mode")
+        keys = {f["key"] for f in pm.PLUGIN_SETTINGS["fields"]}
+        self.assertIn("show_pilot_cursor", keys)
+        self.assertIn("detect_user_takeover", keys)
         r_status = pm.run({"action": "status"}, player=None)
         self.assertIn("status=done", r_status)
         r_stop = pm.run({"action": "stop"}, player=None)
         self.assertIn("status=done", r_stop)
+
+    def test_user_takeover_guard_ignores_pilot_and_catches_user(self):
+        from core.pilot_input_guard import UserTakeoverGuard
+
+        hits = []
+        g = UserTakeoverGuard(hits.append, mouse_threshold_px=24, grace_s=0.1)
+        g._ref_pos = (100, 100)
+        g._pilot_until = 0.0
+
+        # Inside pilot_action(): big mouse move + non-Esc key ignored
+        with g.pilot_action():
+            self.assertEqual(g._check_once((500, 500), 0x41, now=100.0), "")
+            # Esc ALWAYS interrupts even during pilot_action!
+            self.assertEqual(g._check_once((500, 500), 0x1B, now=100.0), "keyboard")
+
+        # Re-arm and test real user mouse jump
+        g._armed = True
+        g._pilot_busy = 0
+        g._pilot_until = 0.0
+        g._ref_pos = (100, 100)
+        self.assertEqual(g._check_once((105, 105), 0, now=101.0), "")  # tiny jitter ignored
+        self.assertEqual(g._check_once((200, 100), 0, now=101.1), "mouse")
+
+        # Re-arm and test real user keypress
+        g._armed = True
+        g._ref_pos = (200, 100)
+        self.assertEqual(g._check_once((200, 100), 0x41, now=102.0), "keyboard")
+
+    def test_on_user_takeover_pauses_and_speaks_prompt(self):
+        from core.pilot_mode import PilotController, PilotConfig
+
+        events = []
+        stub = SimpleNamespace(
+            write_log=lambda t: events.append(("log", t)),
+            request_say=lambda t: events.append(("say", t)),
+            pilot_cursor=lambda a, x=0, y=0, txt="": events.append(("cursor", a, txt)),
+        )
+        pc = PilotController()
+        pc._cfg = PilotConfig(show_pilot_cursor=True, show_hud_panel=False)
+        pc._player = stub
+        pc._running = True
+
+        pc._on_user_takeover("mouse")
+        self.assertTrue(pc.status().paused)
+        self.assertIn("moved your mouse", pc.status().waiting_question)
+        self.assertTrue(any(e[0] == "say" and "moved your mouse" in e[1] for e in events))
+        self.assertTrue(any(e[0] == "cursor" and e[1] == "pause" for e in events))
+
+        pc.resume()
+        self.assertFalse(pc.status().paused)
+        pc._on_user_takeover("keyboard")
+        self.assertTrue(pc.status().paused)
+        self.assertIn("keyboard", pc.status().waiting_question)
+
+    def test_pilot_cursor_overlay_renders_offscreen(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+        from gui.pilot_cursor import PilotCursorOverlay
+
+        app = QApplication.instance() or QApplication([])
+        ov = PilotCursorOverlay()
+        ov.handle_command("show", 300, 200, "PILOT")
+        ov.handle_command("move", 600, 400, "Search")
+        ov.handle_command("click", 600, 400, "LEFT · Search")
+        ov._tick()
+        pm = ov.grab()
+        self.assertFalse(pm.isNull())
+        ov.handle_command("pause", 600, 400, "PAUSED · USER")
+        ov._tick()
+        ov.handle_command("hide")
+        self.assertFalse(ov.isVisible())
+        app.processEvents()
 
 
 if __name__ == "__main__":

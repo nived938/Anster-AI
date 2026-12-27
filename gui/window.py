@@ -200,6 +200,7 @@ class MainWindow(QMainWindow):
     _images_close_sig = pyqtSignal()                    # close multi-image gallery
     _image_loading_sig = pyqtSignal(str, str, str)      # animated preview: title, prompt, stage
     _image_loading_hide_sig = pyqtSignal()              # hide animated preview
+    _pilot_cursor_sig = pyqtSignal(str, int, int, str)  # Pilot cursor: action, x, y, text
     _wake_btns_sig   = pyqtSignal()          # wake state resolved off-thread
     _video_close_sig = pyqtSignal()
     _video_mute_sig  = pyqtSignal(bool)
@@ -551,6 +552,8 @@ class MainWindow(QMainWindow):
         self._images_close_sig.connect(self._on_images_close)
         self._image_loading_sig.connect(self._on_image_loading_show)
         self._image_loading_hide_sig.connect(self._on_image_loading_hide)
+        self._pilot_cursor_sig.connect(self._on_pilot_cursor)
+        self._pilot_cursor_overlay = None
         self._video_close_sig.connect(self._on_video_close)
         self._video_mute_sig.connect(self._on_video_mute)
         self._video_seek_sig.connect(self._on_video_seek)
@@ -926,6 +929,17 @@ class MainWindow(QMainWindow):
             self._video_kind = ""
             self._hud_cam_stack.setCurrentIndex(0)
             self._sync_mic_for_video()
+
+    def _on_pilot_cursor(self, action: str, x: int, y: int, text: str) -> None:
+        """Drive JARVIS Pilot Mode's click-through pointer overlay across all monitors."""
+        if (action or "").strip().lower() == "hide":
+            if self._pilot_cursor_overlay is not None:
+                self._pilot_cursor_overlay.handle_command("hide", 0, 0, "")
+            return
+        if self._pilot_cursor_overlay is None:
+            from gui.pilot_cursor import PilotCursorOverlay
+            self._pilot_cursor_overlay = PilotCursorOverlay(None)
+        self._pilot_cursor_overlay.handle_command(action, int(x), int(y), str(text or ""))
 
     def _set_video_muted(self, muted: bool) -> None:
         """Silence whichever output is carrying the sound for this video."""
