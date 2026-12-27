@@ -119,6 +119,11 @@ models/voice/*.part
 # what the calorie counter logged you eating today
 memory/calorie_state.json
 
+# Runtime image caches, webcam photos & screen verification snapshots
+ai_photos/
+image_cache/
+screen_verify/
+
 # What plugins write beside the app: your print files, your Holo Desk
 # layout, your Shape Studio models
 printing/

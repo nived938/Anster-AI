@@ -69,8 +69,8 @@ def _get_os() -> str:
     return _load_config().get("os_system", "windows").lower()
 
 
-_IMG_MAX_W = 1280
-_IMG_MAX_H = 720
+_IMG_MAX_W = 1920
+_IMG_MAX_H = 1080
 _JPEG_Q    = 82
 
 
@@ -90,13 +90,14 @@ def _compress(img_bytes: bytes, source_format: str = "PNG") -> tuple[bytes, str]
 
 
 def _capture_screen() -> tuple[bytes, str]:
-
+    """Capture ALL connected monitors combined (`monitors[0]`), not just monitor[1]."""
     if not _MSS:
         raise RuntimeError("mss is not installed. Run: pip install mss")
 
-    with mss.mss() as sct:
-        monitors = sct.monitors          # [0] = all combined, [1..n] = real screens
-        target   = monitors[1] if len(monitors) > 1 else monitors[0]
+    mss_cls = getattr(mss, "MSS", None) or mss.mss
+    with mss_cls() as sct:
+        monitors = sct.monitors          # [0] = ALL screens combined, [1..n] = individual screens
+        target   = monitors[0]
         shot     = sct.grab(target)
         png      = mss.tools.to_png(shot.rgb, shot.size)
 

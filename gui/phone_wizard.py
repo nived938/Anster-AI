@@ -4,10 +4,10 @@ from __future__ import annotations
 import io
 import threading
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QPixmap
 from PyQt6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -173,6 +173,19 @@ class PhoneWizardOverlay(QWidget):
         ql = QVBoxLayout(self._qr_card)
         ql.setContentsMargins(14, 14, 14, 14)
         ql.setSpacing(8)
+
+        ep_lbl = QLabel("Connection address (same Wi-Fi LAN or Tailscale):")
+        ep_lbl.setFont(px_font(9))
+        ep_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; border: none;")
+        ql.addWidget(ep_lbl)
+
+        self._ep_combo = QComboBox()
+        self._ep_combo.setStyleSheet(
+            f"QComboBox {{ background: #000d12; color: {C.TEXT}; border: 1px solid {C.BORDER}; padding: 4px 8px; }}"
+        )
+        self._ep_combo.currentIndexChanged.connect(self._rebuild_qr)
+        ql.addWidget(self._ep_combo)
+
         self._app_qr = QLabel()
         self._app_qr.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._app_qr.setStyleSheet("background: #ffffff; padding: 8px; border-radius: 6px;")
@@ -195,6 +208,10 @@ class PhoneWizardOverlay(QWidget):
         ql.addWidget(copy_b)
         self._qr_card.hide()
         pl.addWidget(self._qr_card)
+        self._pair_watch = QTimer(self)
+        self._pair_watch.setInterval(1200)
+        self._pair_watch.timeout.connect(self._check_pair_status)
+        self._was_paired = phoneapp.is_paired()
         pl.addStretch()
         return page
 
@@ -302,6 +319,15 @@ class PhoneWizardOverlay(QWidget):
         row.addWidget(lbl, 1)
 
         if not self._confirm_disc:
+            if info["kind"] == "app" and phoneapp.running():
+                rb = QPushButton("TEST RING")
+                rb.setFixedSize(88, 26)
+                rb.setStyleSheet(btn_css("primary"))
+                rb.clicked.connect(lambda: (
+                    phoneapp.test_ring("JARVIS", "Test ring from your desktop."),
+                    self._set_msg("Ring alert queued for your phone.", C.GREEN),
+                ))
+                row.addWidget(rb)
             db = QPushButton("DISCONNECT")
             db.setFixedSize(96, 26)
             db.setStyleSheet(btn_css("dim"))
@@ -354,20 +380,41 @@ class PhoneWizardOverlay(QWidget):
 
     def _start_phone_app(self) -> None:
         try:
-            res = phoneapp.start()
-            payload = phoneapp.pairing_qr_text(res.get("api_base", ""))
-            self._last_qr_text = payload
-            pm = _make_qr_pixmap(payload, 200)
-            if pm:
-                self._app_qr.setPixmap(pm)
-            self._qr_meta.setText(
-                f"Scan with the JARVIS mobile app.\nLocal E2EE LockBox listening on {res.get('api_base', '')}"
-            )
+            res = phoneapp.start(lan=True)
+            eps = res.get("endpoints") or phoneapp.detect_endpoints(int(res.get("port") or 0))
+            self._ep_combo.blockSignals(True)
+            self._ep_combo.clear()
+            for e in eps:
+                self._ep_combo.addItem(f"{e['label']} — {e['url']}", e["url"])
+            self._ep_combo.blockSignals(False)
+            self._rebuild_qr()
             self._qr_card.show()
-            self._set_msg("E2EE LockBox started and waiting for pairing.", C.GREEN)
+            self._was_paired = phoneapp.is_paired()
+            self._pair_watch.start()
+            self._set_msg("E2EE LockBox ready on LAN/Tailscale — scan the QR with the JARVIS app.", C.GREEN)
             self._refresh_connected()
         except Exception as e:
             self._set_msg(f"Could not start phone app backend: {e}", "#ff8888")
+
+    def _rebuild_qr(self) -> None:
+        ep = str(self._ep_combo.currentData() or "")
+        payload = phoneapp.pairing_qr_text(ep)
+        self._last_qr_text = payload
+        pm = _make_qr_pixmap(payload, 200)
+        if pm:
+            self._app_qr.setPixmap(pm)
+        self._qr_meta.setText(
+            f"Scan with the JARVIS mobile app.\nPrimary endpoint: {ep or 'auto'}\n"
+            f"Link encrypted with X25519 + ChaCha20-Poly1305."
+        )
+
+    def _check_pair_status(self) -> None:
+        now = phoneapp.is_paired()
+        if now and not self._was_paired:
+            self._was_paired = True
+            self._set_msg("Phone paired end-to-end encrypted!", C.GREEN)
+            self._refresh_connected()
+            self._pair_watch.stop()
 
     def _check_tg_token(self) -> None:
         tok = phone_manual.clean_token(self._token_in.text())
@@ -420,4 +467,6 @@ class PhoneWizardOverlay(QWidget):
 
     def hideEvent(self, ev) -> None:
         self._stop_poll.set()
+        if hasattr(self, "_pair_watch"):
+            self._pair_watch.stop()
         super().hideEvent(ev)

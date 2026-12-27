@@ -1055,6 +1055,77 @@ class _BrowserSession:
         await self._async_close()
         return f"{self.browser_name} closed."
 
+    async def _page_digest(self) -> dict:
+        """Lightweight look-before / look-after page state (url, title, text digest, screenshot thumb)."""
+        state = {"url": "", "title": "", "digest": "", "thumb": None}
+        try:
+            if self._page is None or self._page.is_closed():
+                return state
+            state["url"] = str(self._page.url or "")
+            try:
+                state["title"] = str(await self._page.title() or "")[:120]
+            except Exception:
+                pass
+            try:
+                import hashlib
+                body = await self._page.inner_text("body", timeout=2000)
+                state["digest"] = hashlib.blake2b(body[:4000].encode("utf-8", errors="ignore"), digest_size=8).hexdigest()
+            except Exception:
+                pass
+            try:
+                import io
+                from PIL import Image
+                from core import screen_verify
+                png = await self._page.screenshot(full_page=False, timeout=3000)
+                state["thumb"] = screen_verify.thumbnail(Image.open(io.BytesIO(png)))
+            except Exception:
+                pass
+        except Exception:
+            pass
+        return state
+
+    async def run_verified(self, action: str, coro) -> str:
+        """Run an interactive browser action with freefall-style before/after verification."""
+        from core import screen_verify
+        before = await self._page_digest()
+        result = await coro
+        # Skip noisy verification suffix when the action itself failed or returned raw text/url
+        low = str(result or "").lower()
+        if any(tok in low for tok in ("error", "could not find", "status=failed", "no active tab")):
+            return result
+        try:
+            await asyncio.sleep(0.25)
+            after = await self._page_digest()
+            b_snap = screen_verify.Snapshot(
+                timestamp=0.0,
+                window_title=before["title"] or before["url"],
+                thumb=before["thumb"],
+                source="browser" if before["thumb"] is not None else "unavailable",
+            )
+            a_snap = screen_verify.Snapshot(
+                timestamp=0.0,
+                window_title=after["title"] or after["url"],
+                thumb=after["thumb"],
+                source="browser" if after["thumb"] is not None else "unavailable",
+            )
+            rec = screen_verify.compare(b_snap, a_snap, tool="browser_control", action=action, goal=action)
+            url_changed = bool(after["url"] and after["url"] != before["url"])
+            dom_changed = bool(after["digest"] and before["digest"] and after["digest"] != before["digest"])
+            if url_changed or dom_changed or rec.verified:
+                parts = []
+                if url_changed:
+                    parts.append(f"url→{after['url'][:80]}")
+                elif rec.window_changed:
+                    parts.append(f"title→{after['title'][:60]}")
+                if dom_changed:
+                    parts.append("dom changed")
+                if rec.screen_changed:
+                    parts.append(f"diff={rec.diff_score}")
+                return f"{result} [verified: {', '.join(parts) or 'changed'}]"
+            return f"{result} [unverified: no visible page change after {action} — check target]"
+        except Exception:
+            return result
+
 class _SessionRegistry:
     """Manages all active browser sessions."""
 
@@ -1285,34 +1356,34 @@ def browser_control(
                 print(f"[Browser] Could not resume last page ({last}): {e}")
 
         if action == "click":
-            result = sess.run(sess.click(params.get("selector"), params.get("text")))
+            result = sess.run(sess.run_verified("click", sess.click(params.get("selector"), params.get("text"))))
         elif action == "type":
-            result = sess.run(sess.type_text(
-                params.get("selector"), params.get("text", ""), params.get("clear_first", True)))
+            result = sess.run(sess.run_verified("type", sess.type_text(
+                params.get("selector"), params.get("text", ""), params.get("clear_first", True))))
         elif action == "scroll":
-            result = sess.run(sess.scroll(params.get("direction", "down"), int(params.get("amount", 500))))
+            result = sess.run(sess.run_verified("scroll", sess.scroll(params.get("direction", "down"), int(params.get("amount", 500)))))
         elif action == "fill_form":
-            result = sess.run(sess.fill_form(params.get("fields", {})))
+            result = sess.run(sess.run_verified("fill_form", sess.fill_form(params.get("fields", {}))))
         elif action == "smart_click":
-            result = sess.run(sess.smart_click(params.get("description", "")))
+            result = sess.run(sess.run_verified("smart_click", sess.smart_click(params.get("description", ""))))
         elif action == "smart_type":
-            result = sess.run(sess.smart_type(params.get("description", ""), params.get("text", "")))
+            result = sess.run(sess.run_verified("smart_type", sess.smart_type(params.get("description", ""), params.get("text", ""))))
         elif action == "get_text":
             result = sess.run(sess.get_text())
         elif action == "get_url":
             result = sess.run(sess.get_url())
         elif action == "press":
-            result = sess.run(sess.press(params.get("key", "Enter")))
+            result = sess.run(sess.run_verified("press", sess.press(params.get("key", "Enter"))))
         elif action == "close_tab":
             result = sess.run(sess.close_tab())
         elif action == "screenshot":
             result = sess.run(sess.screenshot(params.get("path")))
         elif action == "back":
-            result = sess.run(sess.back())
+            result = sess.run(sess.run_verified("back", sess.back()))
         elif action == "forward":
-            result = sess.run(sess.forward())
+            result = sess.run(sess.run_verified("forward", sess.forward()))
         elif action == "reload":
-            result = sess.run(sess.reload())
+            result = sess.run(sess.run_verified("reload", sess.reload()))
         else:
             result = _unknown_action(action)
 

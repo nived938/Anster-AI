@@ -1036,14 +1036,18 @@ PLUGIN = {
         "This picture could not be opened.",
     ],
     "name": "holo_desk",
-    "brief": "Holo Desk: a full-screen camera view with floating panels moved by hand; 'this' = the panel pointed at.",
+    "brief": "Holo Desk ONLY (separate floating full-screen hand-tracked desk). NEVER use for the main JARVIS HUD UI, photos, or images.",
     "description": (
-        "The Holo Desk: the camera picture fills the screen and glass panels float in it, "
-        "moved by the user's hands. "
+        "The SEPARATE Holo Desk window: a full-screen hand-tracked camera desk with floating glass panels. "
+        "ONLY call this tool when the user EXPLICITLY says 'holo desk' / 'floating desk' / 'desk overlay'. "
+        "NEVER call holo_desk when the user asks to show a photo, take their picture, display web/disk images, "
+        "make an AI image, or put something in the 'HUD' / 'HUD UI' / 'main UI' / 'your screen' — "
+        "for those ALWAYS use ai_photo_studio (webcam photo, AI image, edit current HUD image) or "
+        "image_viewer (disk or web image gallery inside the main JARVIS HUD). "
         "action='open': 'open the holo desk'. action='close'. action='clear' removes every panel. "
-        "action='show' puts a panel on it (opening the desk if needed): panel='clock' | "
+        "action='show' puts a panel on the Holo Desk (opening it if needed): panel='clock' | "
         "'system' | 'weather' (city) | 'news' (topic) | 'notes' | 'routines' (what is coming "
-        "up) | 'model' (path to a .obj, or none for JARVIS's own head) | 'image' (path) | "
+        "up) | 'model' (path to a .obj, or none for JARVIS's own head) | 'image' (existing file/URL path, NEVER 'camera') | "
         "'video' (path or link) | 'text' (title + text: anything the user asks to put on the "
         "desk - a recipe, a list, your answer). "
         "action='this' acts on the panel the user is pointing at or holding - use it whenever "
@@ -1354,6 +1358,19 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         if kind == "text" and not str(p.get("text") or "").strip():
             return "status=failed reason=a text panel needs the text to show."
         path = p.get("path")
+        if kind == "image":
+            raw_p = str(path or "").strip()
+            low_p = raw_p.lower()
+            if not raw_p or low_p in ("camera", "webcam", "selfie", "photo", "me", "hud"):
+                return (
+                    "status=failed reason=holo_desk does not capture webcam photos or draw to the "
+                    "main JARVIS HUD UI. Call ai_photo_studio with action='capture_hud' instead."
+                )
+            if not (low_p.startswith("http://") or low_p.startswith("https://") or Path(raw_p).expanduser().is_file()):
+                return (
+                    f"status=failed reason=image file '{raw_p}' was not found for Holo Desk. "
+                    "For showing images in the main JARVIS HUD UI, use image_viewer or ai_photo_studio."
+                )
         if kind == "video":
             path, why = _video_source(path)
             if not path:

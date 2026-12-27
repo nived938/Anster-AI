@@ -293,11 +293,18 @@ def _launch_and_verify(player, spoken: str, launcher_name: str,
                        before: set[int]) -> None:
     """The part that takes seconds. Speaks ONLY when something needs saying.
 
-    Silence means it worked: the window is on the user's screen and a second
-    announcement over the top of it is noise — the same reasoning
-    whatsapp_call.py applies to a phone that is already ringing.
+    Captures a freefall-style look-before snapshot, runs the launcher, waits
+    for the process to appear, then captures a look-after snapshot and records
+    visual/window verification in core/screen_verify.
     """
     try:
+        from core import screen_verify
+        snap_before = None
+        try:
+            snap_before = screen_verify.snapshot(label="open_before", save_image=False)
+        except Exception:
+            snap_before = None
+
         launcher = _LAUNCHERS[_SYSTEM]
         requested = launcher(launcher_name)
         if not requested and launcher_name.lower() != spoken.lower():
@@ -307,8 +314,35 @@ def _launch_and_verify(player, spoken: str, launcher_name: str,
             spoken, before, timeout=_LAUNCH_TIMEOUT
         )
         if appeared is not None:
-            _log(player, f"{get_assistant_name()}: {appeared.label} is open.")
+            note = ""
+            if snap_before is not None:
+                try:
+                    snap_after, _ = screen_verify.wait_for_change(
+                        snap_before, timeout_s=1.5, save_image=False, label="open_after"
+                    )
+                    rec = screen_verify.compare(
+                        snap_before, snap_after,
+                        tool="open_app", action=f"open({spoken})",
+                        goal=f"Open {spoken}",
+                    )
+                    if rec.window_changed or rec.screen_changed:
+                        note = f" (verified: {rec.reason})"
+                except Exception:
+                    pass
+            _log(player, f"{get_assistant_name()}: {appeared.label} is open.{note}")
             return
+
+        if snap_before is not None:
+            try:
+                snap_after = screen_verify.snapshot(label="open_after", save_image=False)
+                screen_verify.compare(
+                    snap_before, snap_after,
+                    tool="open_app", action=f"open({spoken})",
+                    goal=f"Open {spoken}",
+                    expect_window=spoken,
+                )
+            except Exception:
+                pass
 
         if not requested:
             trouble = (f"{spoken} could not be started - nothing on this system "

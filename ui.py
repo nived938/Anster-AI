@@ -400,6 +400,31 @@ class JarvisUI:
         """
         self._win._image_open_sig.emit(str(path or ""), str(title or ""))
 
+    def show_images(self, items, title: str = "", selected=None) -> None:
+        """Thread-safe: show multiple images (disk paths and/or web URLs) in the HUD gallery.
+
+        Clicking any thumbnail switches to single-image focus mode. Passing
+        `selected` (0-based int) opens straight onto that image.
+        """
+        self._win._images_open_sig.emit(list(items or []), str(title or ""), selected)
+
+    def select_image(self, target) -> None:
+        """Thread-safe: select one image in the open gallery (0-based int,
+        1-based string index, or title substring) or None/'all' for grid."""
+        self._win._images_select_sig.emit(target)
+
+    def close_images(self) -> None:
+        """Thread-safe: close the multi-image gallery and restore the HUD."""
+        self._win._images_close_sig.emit()
+
+    def show_image_loading(self, title: str = "GENERATING IMAGE", prompt: str = "", stage: str = "Starting…") -> None:
+        """Thread-safe: show or update the animated AI image generation preview in the main HUD."""
+        self._win._image_loading_sig.emit(str(title or ""), str(prompt or ""), str(stage or ""))
+
+    def hide_image_loading(self) -> None:
+        """Thread-safe: hide the animated AI image generation preview and restore the HUD."""
+        self._win._image_loading_hide_sig.emit()
+
     def stop_video(self) -> None:
         """Thread-safe: close the video and give the HUD back to the avatar."""
         self._win._video_close_sig.emit()

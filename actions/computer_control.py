@@ -263,11 +263,22 @@ def _clipboard_paste(text: str) -> str:
 
 
 def _screenshot(save_path: str | None = None) -> str:
-    _require_pyautogui()
+    from core import screen_verify
     path = _safe_screenshot_path(save_path)
-    img  = pyautogui.screenshot()
+    img = screen_verify._capture_screen_pil(all_monitors=True)
+    if img is None:
+        _require_pyautogui()
+        img = pyautogui.screenshot()
     img.save(str(path))
-    return f"Screenshot saved: {path}"
+    mons = screen_verify.list_monitors()
+    return outcome.done(
+        "computer_control",
+        action="screenshot",
+        path=str(path),
+        size=f"{img.width}x{img.height}",
+        monitors=max(1, len(mons)),
+        verified=True,
+    )
 
 
 def _clear_field() -> str:
@@ -279,59 +290,27 @@ def _clear_field() -> str:
     return "Field cleared"
 
 def _focus_window(title: str) -> str:
-    os_name = _get_os()
-
-    if os_name == "windows":
+    from core import screen_verify
+    target = (title or "").strip()
+    if not target:
+        return outcome.failed("computer_control", "no window or app name given to focus")
+    ok, cwt, _cwp, detail = screen_verify.ensure_app_focused(target)
+    if ok:
+        mon = 0
         try:
-            script = f'(New-Object -ComObject WScript.Shell).AppActivate("{title}")'
-            subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True, timeout=5, **_WIN_HIDE,
-            )
-            time.sleep(0.3)
-            return f"Focused window: {title}"
-        except Exception as e:
-            return f"focus_window (Windows) failed: {e}"
-
-    if os_name == "mac":
-        script = (
-            f'tell application "System Events" to '
-            f'set frontmost of (first process whose name contains "{title}") to true'
+            mons = screen_verify.list_monitors()
+            mon = len(mons)
+        except Exception:
+            mon = 1
+        return outcome.done(
+            "computer_control",
+            action="focus_window",
+            window=cwt or target,
+            detail=detail,
+            monitors=max(1, mon),
+            verified=True,
         )
-        try:
-            subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, timeout=5,
-            )
-            time.sleep(0.3)
-            return f"Focused window: {title}"
-        except Exception as e:
-            return f"focus_window (macOS) failed: {e}"
-
-    if os_name == "linux":
-        try:
-            result = subprocess.run(
-                ["wmctrl", "-a", title],
-                capture_output=True, timeout=5,
-            )
-            if result.returncode == 0:
-                time.sleep(0.3)
-                return f"Focused window: {title}"
-        except FileNotFoundError:
-            pass
-        try:
-            result = subprocess.run(
-                ["xdotool", "search", "--name", title, "windowactivate"],
-                capture_output=True, timeout=5,
-            )
-            time.sleep(0.3)
-            return f"Focused window: {title}"
-        except FileNotFoundError:
-            return "focus_window (Linux) requires wmctrl or xdotool"
-        except Exception as e:
-            return f"focus_window (Linux) failed: {e}"
-
-    return f"focus_window: unknown OS '{os_name}'"
+    return outcome.failed("computer_control", detail, target=target, focused_now=cwt or "unknown")
 
 def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
     """Close the application the user named — that one, and never this one.
@@ -467,24 +446,37 @@ def _screen_find(description: str) -> tuple[int, int] | None:
         return None
 
     try:
-        from google import genai
         from google.genai import types as gtypes
+        from core import gemini, screen_verify
 
-        _require_pyautogui()
-        w, h  = pyautogui.size()
-        img   = pyautogui.screenshot()
-        buf   = io.BytesIO()
+        img = screen_verify._capture_screen_pil(all_monitors=True)
+        vrect = screen_verify.virtual_rect()
+        mons = screen_verify.list_monitors()
+        if img is None:
+            _require_pyautogui()
+            w, h = pyautogui.size()
+            img = pyautogui.screenshot()
+            vrect = {"left": 0, "top": 0, "width": w, "height": h}
+        else:
+            w, h = img.width, img.height
+
+        buf = io.BytesIO()
         img.save(buf, format="PNG")
         image_bytes = buf.getvalue()
 
+        mon_desc = "; ".join(
+            f"M{m['index']}: {m['width']}x{m['height']} at ({m['left']},{m['top']})"
+            f"{' PRIMARY' if m.get('is_primary') else ''}"
+            for m in mons
+        ) or f"1 screen: {w}x{h}"
+
         prompt = (
-            f"This is a screenshot of a {w}×{h} pixel screen. "
+            f"This combined screenshot spans ALL connected monitors ({w}x{h} px total; {mon_desc}). "
             f"Locate the UI element described as: '{description}'. "
-            f"Reply with ONLY the center coordinates as: x,y "
-            f"If the element is not visible, reply: NOT_FOUND"
+            f"Reply with ONLY the center coordinates inside this image as: x,y "
+            f"If the element is not visible on ANY monitor, reply: NOT_FOUND"
         )
 
-        from core import gemini
         response = gemini.call(
             [gtypes.Part.from_bytes(data=image_bytes, mime_type="image/png"), prompt],
             tier=gemini.FAST, timeout_ms=20_000,
@@ -498,12 +490,80 @@ def _screen_find(description: str) -> tuple[int, int] | None:
 
         match = re.search(r"(\d+)\s*,\s*(\d+)", text)
         if match:
-            return int(match.group(1)), int(match.group(2))
+            lx = int(match.group(1))
+            ly = int(match.group(2))
+            return int(vrect.get("left", 0)) + lx, int(vrect.get("top", 0)) + ly
 
     except Exception as e:
         print(f"[ComputerControl] ⚠️ screen_find failed: {e}")
 
     return None
+
+
+def _run_verified_input(action: str, fn, *, target_app: str = "", label: str = "",
+                        allow_self: bool = False, settle_s: float = 1.8) -> str:
+    """Focus-check, lock, look-BEFORE (all monitors), act, look-AFTER (all monitors), verify."""
+    from core import screen_verify
+
+    target = (target_app or "").strip()
+    if target:
+        ok, wt, _wp, detail = screen_verify.ensure_app_focused(target)
+        if not ok:
+            return outcome.failed("computer_control", detail, action=action, app=target)
+    else:
+        wt, wp = screen_verify.foreground_info()
+        if not allow_self and screen_verify.is_self_window(wp, wt):
+            return outcome.failed(
+                "computer_control",
+                "JARVIS's own window currently has focus — do NOT send in-app "
+                "keys or clicks blindly. Specify 'app_name' (or open the target "
+                "app with open_app first) so I focus it and verify across all screens",
+                action=action,
+                focused_now=wt or "JARVIS",
+            )
+
+    try:
+        with screen_verify.acting_lock():
+            before = screen_verify.snapshot(label="cc_before", save_image=False)
+            detail = fn()
+            after, _ = screen_verify.wait_for_change(
+                before,
+                timeout_s=settle_s,
+                poll_s=0.18,
+                save_image=False,
+                label="cc_after",
+            )
+            rec = screen_verify.compare(
+                before,
+                after,
+                tool="computer_control",
+                action=label or action,
+                goal=target or label or action,
+            )
+    except screen_verify.AgentActing as exc:
+        return outcome.failed("computer_control", str(exc), action=action)
+
+    ch_mons = ",".join(str(m) for m in rec.changed_monitors) if rec.changed_monitors else ""
+    if rec.verified:
+        return outcome.done(
+            "computer_control",
+            action=action,
+            result=detail,
+            window=after.window_title or "unknown",
+            monitors=rec.monitor_count,
+            changed_monitors=ch_mons or ("window" if rec.window_changed else "all"),
+            diff=rec.diff_score,
+            verified=True,
+        )
+    return outcome.unverified(
+        "computer_control",
+        rec.reason,
+        action=action,
+        result=detail,
+        window=after.window_title or "unknown",
+        monitors=rec.monitor_count,
+        diff=rec.diff_score,
+    )
 
 def computer_control(
     parameters: dict,
@@ -567,70 +627,130 @@ def computer_control(
 
     print(f"[ComputerControl] ▶ {action}  {params}")
 
+    target_app = str(
+        params.get("app_name") or params.get("target_app") or params.get("title") or ""
+    ).strip()
+
     try:
 
         if action == "type":
-            return _type(params.get("text", ""))
+            txt = params.get("text", "")
+            return _run_verified_input(
+                "type", lambda: _type(txt),
+                target_app=target_app, label=f"type({len(txt)} chars)",
+            )
 
         if action == "smart_type":
-            return _smart_type(
-                params.get("text", ""),
-                clear_first=params.get("clear_first", True),
+            txt = params.get("text", "")
+            cf = params.get("clear_first", True)
+            return _run_verified_input(
+                "smart_type", lambda: _smart_type(txt, clear_first=cf),
+                target_app=target_app, label=f"smart_type({len(txt)} chars)",
             )
 
         if action in ("click", "left_click"):
-            return _click(params.get("x"), params.get("y"), "left", 1)
+            x, y = params.get("x"), params.get("y")
+            return _run_verified_input(
+                "click", lambda: _click(x, y, "left", 1),
+                target_app=target_app, label=f"click({x},{y})",
+                allow_self=(x is not None and y is not None),
+            )
 
         if action == "double_click":
-            return _click(params.get("x"), params.get("y"), "left", 2)
+            x, y = params.get("x"), params.get("y")
+            return _run_verified_input(
+                "double_click", lambda: _click(x, y, "left", 2),
+                target_app=target_app, label=f"double_click({x},{y})",
+                allow_self=(x is not None and y is not None),
+            )
 
         if action == "right_click":
-            return _click(params.get("x"), params.get("y"), "right", 1)
+            x, y = params.get("x"), params.get("y")
+            return _run_verified_input(
+                "right_click", lambda: _click(x, y, "right", 1),
+                target_app=target_app, label=f"right_click({x},{y})",
+                allow_self=(x is not None and y is not None),
+            )
 
         if action == "move":
             return _move(int(params.get("x", 0)), int(params.get("y", 0)))
 
         if action == "drag":
-            return _drag(
-                int(params.get("x1", 0)), int(params.get("y1", 0)),
-                int(params.get("x2", 0)), int(params.get("y2", 0)),
+            x1, y1 = int(params.get("x1", 0)), int(params.get("y1", 0))
+            x2, y2 = int(params.get("x2", 0)), int(params.get("y2", 0))
+            return _run_verified_input(
+                "drag", lambda: _drag(x1, y1, x2, y2),
+                target_app=target_app, label=f"drag({x1},{y1}->{x2},{y2})",
+                allow_self=True,
             )
 
         if action == "hotkey":
             raw  = params.get("keys", "")
-            keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else raw
-            return _hotkey(*keys)
+            keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else list(raw)
+            return _run_verified_input(
+                "hotkey", lambda: _hotkey(*keys),
+                target_app=target_app, label=f"hotkey({'+'.join(keys)})",
+            )
 
         if action == "press":
-            return _press(params.get("key", "enter"))
+            k = params.get("key", "enter")
+            return _run_verified_input(
+                "press", lambda: _press(k),
+                target_app=target_app, label=f"press({k})",
+            )
 
         if action == "scroll":
-            return _scroll(
-                direction=params.get("direction", "down"),
-                amount=int(params.get("amount", 3)),
+            direction = params.get("direction", "down")
+            amount = int(params.get("amount", 3))
+            return _run_verified_input(
+                "scroll", lambda: _scroll(direction=direction, amount=amount),
+                target_app=target_app, label=f"scroll({direction}x{amount})",
+                allow_self=True,
             )
 
         if action == "copy":
             return _clipboard_get()
 
         if action == "paste":
-            return _clipboard_paste(params.get("text", ""))
+            txt = params.get("text", "")
+            return _run_verified_input(
+                "paste", lambda: _clipboard_paste(txt),
+                target_app=target_app, label=f"paste({len(txt)} chars)",
+            )
 
         if action == "screenshot":
             return _screenshot(params.get("path"))
 
         if action == "screen_find":
-            coords = _screen_find(params.get("description", ""))
-            return f"{coords[0]},{coords[1]}" if coords else "NOT_FOUND"
-
-        if action == "screen_click":
-            desc   = params.get("description", "")
+            desc = params.get("description", "")
             coords = _screen_find(desc)
             if coords:
-                time.sleep(0.2)
-                _click(x=coords[0], y=coords[1])
-                return f"Clicked '{desc}' at {coords}"
-            return f"Element not found on screen: '{desc}'"
+                from core import screen_verify
+                mon = screen_verify.monitor_for_point(coords[0], coords[1])
+                return outcome.done(
+                    "computer_control",
+                    action="screen_find",
+                    x=coords[0],
+                    y=coords[1],
+                    monitor=mon,
+                    description=desc,
+                    verified=True,
+                )
+            return outcome.failed("computer_control", f"element not found on any monitor: '{desc}'")
+
+        if action == "screen_click":
+            desc = params.get("description", "")
+            def _do_screen_click() -> str:
+                coords = _screen_find(desc)
+                if not coords:
+                    raise RuntimeError(f"Element not found on any monitor: '{desc}'")
+                time.sleep(0.15)
+                return _click(x=coords[0], y=coords[1])
+            return _run_verified_input(
+                "screen_click", _do_screen_click,
+                target_app=target_app, label=f"screen_click({desc[:40]})",
+                allow_self=True,
+            )
 
         if action == "wait":
             secs = float(params.get("seconds", 1.0))
@@ -639,7 +759,10 @@ def computer_control(
             return f"Waited {secs}s"
 
         if action == "clear_field":
-            return _clear_field()
+            return _run_verified_input(
+                "clear_field", _clear_field,
+                target_app=target_app, label="clear_field",
+            )
 
         if action == "focus_window":
             return _focus_window(params.get("title", ""))
@@ -676,26 +799,29 @@ def computer_control(
 TOOL = {
     "name": "computer_control",
     "description": (
-        "Direct computer control: type, click, hotkeys, scroll, move mouse, "
-        "screenshots, find elements on screen, and CLOSE an application. "
+        "Direct computer control with ALL-monitor look-before-and-after "
+        "verification and app focus checking: type, click, hotkeys, scroll, "
+        "move mouse, multi-monitor screenshots, find elements on ANY screen, "
+        "and CLOSE an application. "
+        "NEVER send hotkeys, typing, or clicks blindly. Always pass 'app_name' "
+        "(or 'title') when targeting a specific app (e.g. 'Windows Terminal', "
+        "'Code', 'Chrome') — this tool verifies the app is OPEN and brings it "
+        "to the front BEFORE acting, and refuses with status=failed if it is "
+        "not open or if JARVIS itself has focus. Every input action checks ALL "
+        "connected monitors BEFORE and AFTER acting. "
         "Use action='close_app' with 'app_name' whenever the user asks to "
-        "close, quit or exit a program - 'close Spotify', 'quit Chrome', "
-        "'Ferme Steam', 'Schließ Word', 'Discord'u kapat' - in any language. "
-        "Closing a program is ALWAYS this tool, even when a plugin deals with "
-        "that program (a game updater for Steam, a music plugin for Spotify): "
-        "those plugins do their own jobs, they do not close the program. "
-        "Always name the application in 'app_name'; there is no action that "
-        "closes 'whatever is in front', because that is usually the assistant. "
-        "To OPEN an application use the open_app tool instead. "
-        "Read the status the tool returns: 'done' means it was confirmed, "
-        "'unverified' means it was requested and could NOT be confirmed - say "
-        "so rather than claiming success - and 'ask' means nothing was done "
-        "and the question must go to the user first."
+        "close, quit or exit a program. Never leave 'app_name' empty on "
+        "close_app. To OPEN an application use open_app instead. "
+        "Read the status the tool returns STRICTLY: 'done' means a real "
+        "window or screen change was observed on at least one monitor, "
+        "'unverified' means NO monitor changed — tell the user plainly and "
+        "NEVER claim it worked — 'failed' means the app was not open, not "
+        "focused, or the action did not run, and 'ask' means ask the user first."
     ),
     # Used in place of `description` only when a small model is on a tool
     # budget - Gemini still gets the full text. See providers/schema.py.
     "brief": (
-        "Controls the computer: type, click, hotkeys, scroll, screenshots, and close_app to close a named application (put its name in 'app_name'). Use open_app to open one."
+        "Verified multi-monitor computer control: type, click, hotkeys, scroll, screenshots, screen_find/screen_click across ALL screens, focus_window, and close_app. Always pass app_name when acting inside an app."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -707,9 +833,10 @@ TOOL = {
             "app_name": {
                 "type": "STRING",
                 "description": (
-                    "For close_app: the application to close, named as the "
-                    "user said it. Any application running on the machine "
-                    "works - there is no fixed list. Never leave this empty."
+                    "Target application name. Required for close_app. Strongly "
+                    "recommended for hotkey/type/press/click/clear_field/paste "
+                    "so JARVIS checks the app is open and focuses it first "
+                    "instead of acting blindly."
                 )
             },
             "confirmed": {

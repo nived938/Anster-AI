@@ -47,6 +47,26 @@ class HeadlessPlayer:
     def show_image(self, path: str, title: str = "") -> None:
         self.write_log(f"Image: {title or path}")
 
+    def show_images(self, items, title: str = "", selected=None) -> None:
+        self.images = list(items or [])
+        self.selected_image = selected
+        self.write_log(f"Images: {title or 'gallery'} ({len(self.images)} items)")
+
+    def select_image(self, target) -> None:
+        self.selected_image = target
+        self.write_log(f"Image selected: {target}")
+
+    def close_images(self) -> None:
+        self.selected_image = None
+        self.write_log("Images closed")
+
+    def show_image_loading(self, title: str = "GENERATING IMAGE", prompt: str = "", stage: str = "Starting…") -> None:
+        self.image_loading = {"title": title, "prompt": prompt, "stage": stage}
+        self.write_log(f"{title}: {stage}")
+
+    def hide_image_loading(self) -> None:
+        self.image_loading = None
+
     def show_visual(self, card: dict) -> None:
         self.visuals.append(dict(card or {}))
 

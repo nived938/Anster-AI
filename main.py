@@ -431,9 +431,10 @@ TOOL_DECLARATIONS = [
     {
         "name": "screen_process",
         "description": (
-            "Captures the screen or webcam image and lets you analyze it. "
+            "Captures the screen or webcam image ONLY to look at and analyze it to answer a question. "
             "MUST be called when user asks what is on screen, what you see, "
             "look at camera, analyze my screen, etc. "
+            "NOT for taking a photo to display in the HUD UI (use ai_photo_studio action='capture_hud' for that). "
             "You have NO visual ability without this tool. "
             "After the image is captured it is sent directly to you — describe what you see and answer the user's question. "
             "When using camera: the live view stays open until user says close it or calls close_camera."

@@ -105,7 +105,24 @@ with tempfile.TemporaryDirectory() as td:
         check("lockbox sendMessage ok", r_send.status_code == 200 and r_send.json()["ok"] is True)
 
         lb.push_ring("JARVIS", "Wake up call")
-        r_ev = cli.post("/app/events", json={"since_id": 0})
+        # Unauthenticated /app/events must be rejected once paired
+        r_ev_unauth = cli.post("/app/events", json={"since_id": 0})
+        check("lockbox rejects unauth /app/events when paired", r_ev_unauth.status_code == 401)
+
+        def _auth_hdr(scope: str) -> dict:
+            ts = str(int(time.time()))
+            tag = e2ee.auth_tag(cu, link, f"{ts}|{scope}")
+            return {"X-Jarvis-Auth": f"{ts}.{tag}"}
+
+        r_ping = cli.post("/app/ping")
+        check("lockbox /app/ping ok", r_ping.status_code == 200 and r_ping.json()["paired"] is True)
+
+        r_st = cli.post("/app/status", headers=_auth_hdr("/app/status"))
+        check("lockbox /app/status E2EE ok", r_st.status_code == 200 and "box" in r_st.json())
+        st_plain = e2ee.open_box(cd, link, "pc->phone-rpc", r_st.json()["box"])
+        check("lockbox /app/status decrypts", "cpu" in st_plain and "permissions" in st_plain)
+
+        r_ev = cli.post("/app/events", json={"since_id": 0}, headers=_auth_hdr("/app/events"))
         evs = r_ev.json().get("events") or []
         check("lockbox outbox has message + ring", len(evs) == 2 and any(e["event"] == "ring" for e in evs))
         opened_ring = ph_cli.open(next(e["box"] for e in evs if e["event"] == "ring"), sender="pc")
@@ -121,6 +138,27 @@ with tempfile.TemporaryDirectory() as td:
         check("lockbox file persisted", len(frows) == 1 and frows[0]["name"] == "notes.txt")
         r_dl = cli.get(f"/file/bottok_abc/{frows[0]['file_id']}/notes.txt")
         check("lockbox file download ok", r_dl.status_code == 200 and r_dl.content == b"hello file")
+
+        # E2EE phone download of sealed blob using file_key from outbox
+        r_ev2 = cli.post("/app/events", json={"since_id": evs[-1]["id"]}, headers=_auth_hdr("/app/events"))
+        f_ev = next(e for e in r_ev2.json()["events"] if e["event"] == "file")
+        f_plain_meta = ph_cli.open(f_ev["box"], sender="pc")["file"]
+        r_edl_bad = cli.get(f"/app/file/{f_plain_meta['file_id']}")
+        check("lockbox rejects unauth blob download", r_edl_bad.status_code == 401)
+        r_edl = cli.get(f"/app/file/{f_plain_meta['file_id']}", headers=_auth_hdr(f"/app/file/{f_plain_meta['file_id']}"))
+        check("lockbox encrypted blob decrypts", r_edl.status_code == 200 and e2ee.open_blob(r_edl.content, f_plain_meta["file_key"]) == b"hello file")
+
+        # E2EE phone -> PC file upload (voice note)
+        up_blob, up_key = e2ee.seal_blob(b"voice-bytes-123")
+        up_meta_box = ph_cli.seal({"kind": "voice", "name": "note.m4a", "mime": "audio/m4a", "file_key": up_key})
+        r_up = cli.post(
+            "/app/file/upload",
+            data={"box": up_meta_box},
+            files={"blob": ("note.m4a.enc", up_blob, "application/octet-stream")},
+        )
+        check("lockbox E2EE voice upload ok", r_up.status_code == 200 and r_up.json()["ok"] is True)
+        up_fid = r_up.json()["file_id"]
+        check("lockbox decrypted upload stored", lb.store.file_path(up_fid, sealed=False).read_bytes() == b"voice-bytes-123")
     finally:
         lb.store.close()
 

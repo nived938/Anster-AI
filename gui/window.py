@@ -195,6 +195,11 @@ class MainWindow(QMainWindow):
     _apps_sig       = pyqtSignal(list)       # Deck: the open apps, looked up off the UI thread
     _video_open_sig  = pyqtSignal(str, str, bool, str)  # video, title, muted, audio
     _image_open_sig  = pyqtSignal(str, str)   # still picture on the HUD: path, title
+    _images_open_sig = pyqtSignal(object, str, object)  # multi-image gallery: items, title, selected
+    _images_select_sig = pyqtSignal(object)             # focus one image (0-based int / 1-based str / title) or None/'all'
+    _images_close_sig = pyqtSignal()                    # close multi-image gallery
+    _image_loading_sig = pyqtSignal(str, str, str)      # animated preview: title, prompt, stage
+    _image_loading_hide_sig = pyqtSignal()              # hide animated preview
     _wake_btns_sig   = pyqtSignal()          # wake state resolved off-thread
     _video_close_sig = pyqtSignal()
     _video_mute_sig  = pyqtSignal(bool)
@@ -328,15 +333,22 @@ class MainWindow(QMainWindow):
         self._video_cont = QWidget()
         self._video_cont.setStyleSheet(f"background: {C.BG};")
         _vid_v = QVBoxLayout(self._video_cont)
-        _vid_v.setContentsMargins(8, 6, 8, 8)
-        _vid_v.setSpacing(4)
+        _vid_v.setContentsMargins(10, 14, 10, 10)
+        _vid_v.setSpacing(6)
 
-        _vid_hdr = QHBoxLayout()
+        _vid_hdr_bar = QFrame()
+        _vid_hdr_bar.setFixedHeight(30)
+        _vid_hdr_bar.setStyleSheet(
+            f"QFrame {{ background: {C.PANEL2}; border: 1px solid {C.BORDER}; border-radius: 3px; }}"
+        )
+        _vid_hdr = QHBoxLayout(_vid_hdr_bar)
+        _vid_hdr.setContentsMargins(10, 0, 6, 0)
+        _vid_hdr.setSpacing(6)
         self._video_title = QLabel("▶  VIDEO")
         self._video_title.setFont(hud_font(9, QFont.Weight.Bold))
-        self._video_title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
-        _vid_hdr.addWidget(self._video_title)
-        _vid_hdr.addStretch()
+        self._video_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._video_title.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
+        _vid_hdr.addWidget(self._video_title, stretch=1)
 
         def _vid_btn(text: str) -> QPushButton:
             b = QPushButton(text)
@@ -361,7 +373,7 @@ class MainWindow(QMainWindow):
         _vid_x = _vid_btn("✕  CLOSE")
         _vid_x.clicked.connect(self.stop_video)
         _vid_hdr.addWidget(_vid_x)
-        _vid_v.addLayout(_vid_hdr)
+        _vid_v.addWidget(_vid_hdr_bar)
 
         # A GRAPHICS ITEM, NOT A QVideoWidget.
         #
@@ -443,11 +455,23 @@ class MainWindow(QMainWindow):
             self._video_sound_out = None
             self._video_sync = None
 
-        # Stack: 0 = animated HUD, 1 = live camera, 2 = video
+        # Multi-image HUD gallery (page 3): disk + web images, focus on click
+        from gui.image_gallery import ImageGalleryWidget
+        self._image_gallery = ImageGalleryWidget(self)
+        self._image_gallery.close_requested.connect(self.stop_video)
+
+        # Animated AI image generation preview (page 4)
+        from gui.image_gen_overlay import ImageGenOverlay
+        self._image_gen_overlay = ImageGenOverlay(self)
+        self._image_gen_overlay.close_requested.connect(self._on_image_loading_hide)
+
+        # Stack: 0 = animated HUD, 1 = live camera, 2 = video/single image, 3 = image gallery, 4 = image gen loader
         self._hud_cam_stack = QStackedWidget()
         self._hud_cam_stack.addWidget(self.hud)
         self._hud_cam_stack.addWidget(_cam_cont)
         self._hud_cam_stack.addWidget(self._video_cont)
+        self._hud_cam_stack.addWidget(self._image_gallery)
+        self._hud_cam_stack.addWidget(self._image_gen_overlay)
 
         self._center_split = QSplitter(Qt.Orientation.Vertical)
         self._center_split.setHandleWidth(10)
@@ -522,6 +546,11 @@ class MainWindow(QMainWindow):
         self._wake_btns_sig.connect(self._refresh_wake_btns)
         self._video_open_sig.connect(self._on_video_open)
         self._image_open_sig.connect(self._on_image_open)
+        self._images_open_sig.connect(self._on_images_open)
+        self._images_select_sig.connect(self._on_images_select)
+        self._images_close_sig.connect(self._on_images_close)
+        self._image_loading_sig.connect(self._on_image_loading_show)
+        self._image_loading_hide_sig.connect(self._on_image_loading_hide)
         self._video_close_sig.connect(self._on_video_close)
         self._video_mute_sig.connect(self._on_video_mute)
         self._video_seek_sig.connect(self._on_video_seek)
@@ -714,6 +743,8 @@ class MainWindow(QMainWindow):
         # be visible.
         self._image_item.setVisible(False)
         self._image_item.setPixmap(QPixmap())
+        self._image_gallery.clear()
+        self._image_gen_overlay.stop_loading()
         if self._video_item is not None:
             self._video_item.setVisible(True)
         self._video_mute_btn.setVisible(True)
@@ -768,6 +799,8 @@ class MainWindow(QMainWindow):
 
         if self._video_item is not None:
             self._video_item.setVisible(False)
+        self._image_gallery.clear()
+        self._image_gen_overlay.stop_loading()
         self._image_item.setPixmap(pixmap)
         self._image_item.setVisible(True)
         self._video_title.setText(f"◧  {(title[:44] if title else 'PICTURE')}")
@@ -775,6 +808,7 @@ class MainWindow(QMainWindow):
         self._video_on = True
         self._sync_mic_for_video()
         self._fit_video()
+        QTimer.singleShot(0, self._fit_video)
 
     def _fit_video(self, *_a) -> None:
         """Size whatever is on the surface to the panel, keeping its shape."""
@@ -790,8 +824,9 @@ class MainWindow(QMainWindow):
             if native.isEmpty():
                 return
             view = self._video_widget.viewport().size()
-            scale = min(view.width() / native.width(),
-                        view.height() / native.height())
+            vw = max(1, view.width() - 8)
+            vh = max(1, view.height() - 8)
+            scale = min(vw / native.width(), vh / native.height())
             if showing_image:
                 # A pixmap item has no setSize, so it is scaled instead — and
                 # capped, because a thumbnail blown up to fill the panel looks
@@ -817,11 +852,80 @@ class MainWindow(QMainWindow):
         self._video_kind = ""
         self._image_item.setVisible(False)
         self._image_item.setPixmap(QPixmap())   # a full-resolution photo is MB
+        self._image_gallery.clear()
+        self._image_gen_overlay.stop_loading()
         if self._video_item is not None:
             self._video_item.setVisible(True)
         self._video_mute_btn.setVisible(True)
         self._hud_cam_stack.setCurrentIndex(0)
         self._sync_mic_for_video()      # gives the microphone back
+
+    def _on_images_open(self, items: object, title: str, selected: object) -> None:
+        """Open the multi-image HUD gallery (disk files and/or web URLs)."""
+        img_list = list(items or [])
+        if not img_list:
+            return
+        self._cam_stop.set()
+        if self._video_sync:
+            self._video_sync.stop()
+        for p in (self._video_player, self._video_sound):
+            if p:
+                p.stop()
+                p.setSource(QUrl())
+        self._video_split = False
+        self._video_kind = "gallery"
+        self._set_video_muted(True)
+        self._video_mute_btn.setVisible(False)
+        self._image_item.setVisible(False)
+        self._image_item.setPixmap(QPixmap())
+        self._image_gen_overlay.stop_loading()
+        sel = int(selected) if isinstance(selected, int) and selected >= 0 else None
+        self._image_gallery.set_images(img_list, title=title or "IMAGES", selected=sel)
+        self._hud_cam_stack.setCurrentIndex(3)
+        self._video_on = True
+        self._sync_mic_for_video()
+
+    def _on_images_select(self, target: object) -> None:
+        """Switch gallery focus to one image, or back to the multi-image grid."""
+        if not self._image_gallery:
+            return
+        if self._image_gallery.select_target(target):
+            self._hud_cam_stack.setCurrentIndex(3)
+            self._video_kind = "gallery"
+            self._video_on = True
+
+    def _on_images_close(self) -> None:
+        """Close the multi-image HUD gallery and return to the reactor avatar."""
+        self._on_video_close()
+
+    def _on_image_loading_show(self, title: str, prompt: str, stage: str) -> None:
+        """Show/update the animated AI image generation preview inside the main HUD."""
+        self._cam_stop.set()
+        if self._video_sync:
+            self._video_sync.stop()
+        for p in (self._video_player, self._video_sound):
+            if p:
+                p.stop()
+                p.setSource(QUrl())
+        self._video_split = False
+        self._video_kind = "generating"
+        self._set_video_muted(True)
+        self._image_item.setVisible(False)
+        self._image_item.setPixmap(QPixmap())
+        self._image_gallery.clear()
+        self._image_gen_overlay.start_loading(title=title, prompt=prompt, stage=stage)
+        self._hud_cam_stack.setCurrentIndex(4)
+        self._video_on = True
+        self._sync_mic_for_video()
+
+    def _on_image_loading_hide(self) -> None:
+        """Stop the animated image generation preview and restore the reactor if still showing."""
+        self._image_gen_overlay.stop_loading()
+        if self._hud_cam_stack.currentIndex() == 4:
+            self._video_on = False
+            self._video_kind = ""
+            self._hud_cam_stack.setCurrentIndex(0)
+            self._sync_mic_for_video()
 
     def _set_video_muted(self, muted: bool) -> None:
         """Silence whichever output is carrying the sound for this video."""
@@ -950,13 +1054,19 @@ class MainWindow(QMainWindow):
                 self._video_sync.start()
 
     def video_state(self) -> dict:
-        """What is on the display: kind ('video' | 'image' | ''), position and
-        duration in seconds, paused. Safe to read from any thread."""
+        """What is on the display: kind ('video' | 'image' | 'gallery' | ''), position and
+        duration in seconds, paused, plus gallery state when open. Safe from any thread."""
         kind = getattr(self, "_video_kind", "") if self._video_on else ""
-        return {"kind": kind,
-                "position": getattr(self, "_video_pos_ms", 0) / 1000.0,
-                "duration": getattr(self, "_video_dur_ms", 0) / 1000.0,
-                "paused": bool(getattr(self, "_video_paused", False))}
+        out = {"kind": kind,
+               "position": getattr(self, "_video_pos_ms", 0) / 1000.0,
+               "duration": getattr(self, "_video_dur_ms", 0) / 1000.0,
+               "paused": bool(getattr(self, "_video_paused", False))}
+        if kind == "gallery" and hasattr(self, "_image_gallery"):
+            try:
+                out["gallery"] = self._image_gallery.state()
+            except Exception:
+                pass
+        return out
 
     # ------------------------------------------------------------------
     # Icon generation — arc-reactor style, rendered with Pillow
